@@ -117,7 +117,7 @@ POST /v1/reviews?async=true
 ### 本地启动
 
 ```bash
-git clone <你的 GitHub 仓库地址>
+git clone https://github.com/ZhuoS62/evoagent-pr-reviewer.git
 cd evoagent-pr-reviewer
 
 python3.11 -m venv .venv
