@@ -49,6 +49,13 @@ flowchart LR
 | Finding 质量门禁 | `/evoagent/gates.py` |
 | Web 管理台 | `/web/index.html`、`/web/app.js`、`/web/app.css` |
 
+### 离线评测边界
+
+- `evoagent/evaluation/dataset.py`：加载、校验评分用例并生成数据集指纹。
+- `evoagent/evaluation/matching.py`：确定性匹配预期发现和审查结果。
+- `evoagent/evaluation/comparison.py`：比较已生成的指标和门禁结果。
+- `evoagent/evaluation_harness.py`：组织评测运行，保留旧的导入入口。现有 API、审查执行路径和依赖不变。
+
 ## 从 `POST /v1/reviews` 到 Report
 
 ### 同步模式

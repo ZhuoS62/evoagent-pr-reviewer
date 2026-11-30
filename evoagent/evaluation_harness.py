@@ -1,155 +1,27 @@
-"""End-to-end PR diff evaluation with reproducible matching and repair gates."""
-import hashlib
-import json
+"""End-to-end PR diff evaluation runner and compatibility exports."""
 import re
 import time
-from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional
 
 from .diff_parser import parse_unified_diff
+from .evaluation.comparison import comparison_summary as comparison_summary
+from .evaluation.dataset import (
+    SEVERITY_RANK as SEVERITY_RANK,
+    _canonical_json as _canonical_json,
+    _normalized_path as _normalized_path,
+    dataset_fingerprint as dataset_fingerprint,
+    load_jsonl as load_jsonl,
+    validate_case as validate_case,
+)
+from .evaluation.matching import (
+    Match as Match,
+    _candidate_edges as _candidate_edges,
+    one_to_one_match as one_to_one_match,
+)
 from .finding_identity import RULE_TO_CWE, canonical_identity
 from .models import Finding, Severity
 from .reviewer import Reviewer
 from .verifier import RepairVerifier
-
-
-SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
-
-@dataclass
-class Match:
-    expected_index: int
-    predicted_index: int
-    location_distance: int
-
-
-def _canonical_json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-
-
-def dataset_fingerprint(cases: Iterable[dict]) -> str:
-    """Fingerprint exactly what is scored, independent of JSONL formatting."""
-    digest = hashlib.sha256()
-    for case in sorted(cases, key=lambda item: str(item["id"])):
-        digest.update(_canonical_json(case).encode("utf-8"))
-        digest.update(b"\n")
-    return digest.hexdigest()
-
-
-def load_jsonl(path: str) -> List[dict]:
-    cases = []
-    with open(path, "r", encoding="utf-8") as handle:
-        for line_number, raw in enumerate(handle, 1):
-            if not raw.strip():
-                continue
-            try:
-                case = json.loads(raw)
-            except json.JSONDecodeError as exc:
-                raise ValueError("invalid JSON on line %d: %s" % (line_number, exc)) from exc
-            validate_case(case, line_number)
-            cases.append(case)
-    ids = [str(case["id"]) for case in cases]
-    if len(ids) != len(set(ids)):
-        raise ValueError("dataset contains duplicate case ids")
-    return cases
-
-
-def validate_case(case: dict, line_number: int = 0) -> None:
-    prefix = "dataset line %d" % line_number if line_number else "evaluation case"
-    for field in ("id", "repository", "pull_request", "split", "diff", "expected_findings"):
-        if field not in case:
-            raise ValueError("%s is missing %s" % (prefix, field))
-    if case["split"] not in {"train", "validation", "holdout"}:
-        raise ValueError("%s has invalid split" % prefix)
-    parsed = parse_unified_diff(str(case["diff"]))
-    if not parsed.files or not parsed.added_lines:
-        raise ValueError("%s does not contain a scoreable unified diff" % prefix)
-    if not isinstance(case["expected_findings"], list):
-        raise ValueError("%s expected_findings must be an array" % prefix)
-    added_locations = {
-        (_normalized_path(item.path), int(item.line)) for item in parsed.added_lines
-    }
-    for expected in case["expected_findings"]:
-        for field in ("path", "start_line", "end_line", "cwe", "severity"):
-            if field not in expected:
-                raise ValueError("%s finding is missing %s" % (prefix, field))
-        if str(expected["severity"]).lower() not in SEVERITY_RANK:
-            raise ValueError("%s finding has invalid severity" % prefix)
-        if int(expected["start_line"]) > int(expected["end_line"]):
-            raise ValueError("%s finding has an inverted line range" % prefix)
-        expected_path = _normalized_path(str(expected["path"]))
-        if not any(
-            path == expected_path
-            and int(expected["start_line"]) <= line <= int(expected["end_line"])
-            for path, line in added_locations
-        ):
-            raise ValueError("%s finding does not cover an added line" % prefix)
-
-
-def _normalized_path(path: str) -> str:
-    value = path.replace("\\", "/").strip()
-    return value[2:] if value.startswith(("a/", "b/")) else value
-
-
-def _candidate_edges(
-    expected: List[dict], predicted: List[Finding], line_tolerance: int,
-) -> Dict[int, List[Tuple[int, int]]]:
-    edges: Dict[int, List[Tuple[int, int]]] = {}
-    for expected_index, truth in enumerate(expected):
-        start = int(truth["start_line"])
-        end = int(truth["end_line"])
-        truth_path = _normalized_path(str(truth["path"]))
-        truth_identity = canonical_identity(
-            truth.get("rule_id", ""), truth.get("cwe", "")
-        )
-        options = []
-        for predicted_index, finding in enumerate(predicted):
-            if _normalized_path(finding.path) != truth_path:
-                continue
-            if truth_identity and canonical_identity(
-                finding.rule_id, getattr(finding, "cwe", "")
-            ) != truth_identity:
-                continue
-            if start <= finding.line <= end:
-                distance = 0
-            else:
-                distance = min(abs(finding.line - start), abs(finding.line - end))
-            if distance <= line_tolerance:
-                options.append((predicted_index, distance))
-        edges[expected_index] = sorted(options, key=lambda item: (item[1], item[0]))
-    return edges
-
-
-def one_to_one_match(
-    expected: List[dict], predicted: List[Finding], line_tolerance: int = 2,
-) -> List[Match]:
-    """Maximum-cardinality bipartite matching with deterministic edge ordering."""
-    edges = _candidate_edges(expected, predicted, line_tolerance)
-    prediction_owner: Dict[int, int] = {}
-
-    def assign(expected_index: int, visited: set) -> bool:
-        for predicted_index, _distance in edges.get(expected_index, []):
-            if predicted_index in visited:
-                continue
-            visited.add(predicted_index)
-            previous = prediction_owner.get(predicted_index)
-            if previous is None or assign(previous, visited):
-                prediction_owner[predicted_index] = expected_index
-                return True
-        return False
-
-    # Constrained truths go first so flexible ranges do not consume their only edge.
-    order = sorted(range(len(expected)), key=lambda index: (len(edges[index]), index))
-    for expected_index in order:
-        assign(expected_index, set())
-
-    matches = []
-    for predicted_index, expected_index in prediction_owner.items():
-        distance = next(
-            distance for index, distance in edges[expected_index]
-            if index == predicted_index
-        )
-        matches.append(Match(expected_index, predicted_index, distance))
-    return sorted(matches, key=lambda item: (item.expected_index, item.predicted_index))
 
 
 class FixtureRepairer:
@@ -414,89 +286,3 @@ class EndToEndEvaluationHarness:
                 totals["e2e_successes"], totals["risk_cases"], 0.0
             ),
         }
-
-
-def comparison_summary(
-    baseline: dict, candidate: dict, minimum_f1_improvement: float = 0.02,
-    minimum_execution_success: float = 0.98, minimum_safe_fix_rate: float = 0.75,
-    minimum_e2e_fix_rate: float = 0.60,
-) -> Dict[str, Any]:
-    metrics = (
-        "precision", "recall", "f1", "severity_accuracy", "high_risk_recall",
-        "clean_accuracy", "execution_success_rate", "safe_fix_rate",
-        "e2e_security_fix_rate",
-    )
-    quantitative_gates = {
-        "validation_f1_improvement": {
-            "passed": (
-                candidate["by_split"]["validation"]["f1"]
-                >= baseline["by_split"]["validation"]["f1"] + minimum_f1_improvement
-            ),
-            "minimum_delta": minimum_f1_improvement,
-        },
-        "high_risk_recall_non_regression": {
-            "passed": (
-                candidate["metrics"]["high_risk_recall"]
-                >= baseline["metrics"]["high_risk_recall"]
-            ),
-        },
-        "clean_accuracy_non_regression": {
-            "passed": (
-                candidate["metrics"]["clean_accuracy"]
-                >= baseline["metrics"]["clean_accuracy"]
-            ),
-        },
-        "holdout_f1_non_regression": {
-            "passed": (
-                candidate["by_split"]["holdout"]["f1"]
-                >= baseline["by_split"]["holdout"]["f1"]
-            ),
-        },
-        "execution_success": {
-            "passed": (
-                candidate["metrics"]["execution_success_rate"]
-                >= minimum_execution_success
-            ),
-            "minimum": minimum_execution_success,
-        },
-        "safe_fix_rate": {
-            "passed": candidate["metrics"]["safe_fix_rate"] >= minimum_safe_fix_rate,
-            "minimum": minimum_safe_fix_rate,
-        },
-        "e2e_security_fix_rate": {
-            "passed": (
-                candidate["metrics"]["e2e_security_fix_rate"] >= minimum_e2e_fix_rate
-            ),
-            "minimum": minimum_e2e_fix_rate,
-        },
-    }
-    source_kinds = set(candidate["dataset"].get("source_kinds") or [])
-    provenance_gate = {
-        "passed": source_kinds == {"public-github-pr"},
-        "required_source_kind": "public-github-pr",
-        "actual_source_kinds": sorted(source_kinds),
-    }
-    gates = dict(quantitative_gates)
-    gates["production_data_provenance"] = provenance_gate
-    quantitative_passed = all(
-        item["passed"] for item in quantitative_gates.values()
-    )
-    return {
-        "dataset_sha256": candidate["dataset"]["sha256"],
-        "baseline": baseline["name"],
-        "candidate": candidate["name"],
-        "deltas": {
-            metric: round(
-                candidate["metrics"][metric] - baseline["metrics"][metric], 4
-            )
-            for metric in metrics
-        },
-        "release_gate": {
-            "passed": all(item["passed"] for item in gates.values()),
-            "quantitative_passed": quantitative_passed,
-            "production_activation_allowed": (
-                quantitative_passed and provenance_gate["passed"]
-            ),
-            "gates": gates,
-        },
-    }
